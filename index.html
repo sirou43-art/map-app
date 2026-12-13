@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>地図帖</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<style>
+:root{--bg:#fff;--fg:#17242b;--sub:#5d6b72;--line:#d5dee2;--ac:#0b6e75;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#152026;--fg:#e6eef1;--sub:#9fb0b8;--line:#2e3e47;--ac:#4cc3c9;color-scheme:dark}}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{display:flex;flex-direction:column;background:var(--bg);color:var(--fg);font-family:system-ui,sans-serif}
+header{display:flex;gap:6px;padding:calc(8px + env(safe-area-inset-top)) 8px 8px}
+input,button,select{font:inherit;font-size:16px;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;min-height:44px}
+input{flex:1;min-width:0}
+button.p{background:var(--ac);border-color:var(--ac);color:var(--bg)}
+#map{flex:1;min-height:0;z-index:0}
+#panel{height:36%;overflow:auto;padding:0 10px}
+.row{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line)}
+.row div{flex:1 0 100%;min-width:0;cursor:pointer}
+.row button{flex:1}
+.row small{display:block;color:var(--sub)}
+.bar{display:flex;gap:6px;padding:8px 0;flex-wrap:wrap}
+.on{border-color:var(--ac);border-width:2px}
+nav{display:flex;gap:6px;padding:6px 8px calc(6px + env(safe-area-inset-bottom))}
+nav button{flex:1}
+summary{padding:10px 0;font-weight:600}
+details details{padding-left:12px}
+</style>
+</head>
+<body>
+<header>
+<input id="q" type="search" placeholder="場所・店名・ジャンル" enterkeyhint="search">
+<button id="go" class="p">検索</button>
+<button id="clear">結果を消す</button>
+</header>
+<div id="map"></div>
+<div id="panel"></div>
+<nav>
+<button data-t="results">結果</button>
+<button data-t="history">履歴</button>
+<button data-t="favs">お気に入り</button>
+</nav>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script>
+const $=s=>document.querySelector(s);
+const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}};
+const save=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch{alert('保存できませんでした')}};
+let map,me=null;
+let results=[],markers=[],routes=[],lines=[],sel=0,dest=null,mode='car',tab='results';
+let history_=load('osm_history',[]),favs=load('osm_favs',[]);
+
+function el(tag,text,props={}){const e=document.createElement(tag);if(text)e.textContent=text;return Object.assign(e,props)}
+function btn(text,fn,cls=''){return el('button',text,{onclick:fn,className:cls})}
+function row(title,sub,tap,...buttons){
+  const r=el('div','',{className:'row'}),d=el('div','',{onclick:tap});
+  d.append(el('span',title),el('small',sub));r.append(d,...buttons);return r;
+}
+
+/* ---- 起動（APIキー不要） ---- */
+function start(){
+  map=L.map('map').setView([34.75,135.34],13);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,
+    attribution:'© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors | <a href="https://www.openstreetmap.org/fixthemap">地図を修正</a>'}).addTo(map);
+  locate().then(p=>{if(p)map.setView([p.lat,p.lng],14)});
+  render();
+}
+/* 無料サーバーの利用条件に合わせ、通信は1秒に1回まで */
+let nextAt=0;
+async function getJson(url){
+  const wait=Math.max(0,nextAt-Date.now());nextAt=Date.now()+wait+1100;
+  await new Promise(ok=>setTimeout(ok,wait));
+  const res=await fetch(url);
+  if(!res.ok)throw new Error('サーバー応答 '+res.status);
+  return res.json();
+}
+
+/* ---- 検索 ---- */
+function genre(key,val){
+  if(val==='cafe')return 'カフェ';
+  if(['restaurant','fast_food','bar','pub','bakery','food_court'].includes(val))return '飲食';
+  if(key==='shop')return '買い物';
+  if(['library','museum','gallery','theatre','arts_centre','cinema'].includes(val))return '図書館・文化';
+  if(['hotel','guest_house','hostel','motel'].includes(val))return '宿泊';
+  if(['hospital','clinic','pharmacy','dentist','doctors'].includes(val))return '医療';
+  if(['railway','public_transport','aeroway'].includes(key)||['parking','bus_station'].includes(val))return '交通';
+  if(['tourism','leisure','historic'].includes(key)||val==='place_of_worship')return '観光・公園';
+  return 'その他';
+}
+function toSpot(f){
+  const p=f.properties,[lng,lat]=f.geometry.coordinates;
+  const join=(...a)=>[...new Set(a.filter(Boolean))].join('');
+  return {id:p.osm_type+p.osm_id,name:p.name||join(p.street,p.housenumber)||'名称なし',
+    addr:join(p.state,p.county,p.city,p.district,p.street,p.housenumber),pos:{lat,lng},
+    area:join(p.state,p.city||p.county,(p.district||'').endsWith('区')?p.district:'')||'エリア不明',
+    genre:genre(p.osm_key,p.osm_value)};
+}
+let searching=0;
+async function search(q,center,zoom){
+  if(!q)return;
+  if(center)map.setView([center.lat,center.lng],zoom);
+  const c=map.getCenter(),z=map.getZoom(),id=++searching;
+  try{
+    const data=await getJson(`https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&lat=${c.lat}&lon=${c.lng}&zoom=${z}&limit=15&lang=default`);
+    if(id!==searching)return;
+    history_=[{q,center:{lat:c.lat,lng:c.lng},zoom:z,at:Date.now()},...history_.filter(h=>h.q!==q)].slice(0,5);save('osm_history',history_);
+    clearRoute();results=data.features.map(toSpot);drawMarkers();
+    if(results.length)map.fitBounds(results.map(r=>[r.pos.lat,r.pos.lng]),{padding:[30,30],maxZoom:16});
+    else alert('見つかりませんでした。施設名や「地名＋種類」でお試しください');
+    tab='results';render();
+  }catch(e){alert('検索に失敗しました：'+e.message)}
+}
+function drawMarkers(){
+  markers.forEach(m=>m.remove());
+  markers=results.map(r=>L.circleMarker([r.pos.lat,r.pos.lng],{radius:10,color:'#fff',weight:2,fillColor:'#0b6e75',fillOpacity:1})
+    .addTo(map).on('click',()=>showRoute(r)));
+}
+function clearResults(){searching++;results=[];drawMarkers();clearRoute();$('#q').value='';render()}
+function removeResult(r){results=results.filter(x=>x!==r);drawMarkers();if(dest?.id===r.id)clearRoute();render()}
+
+/* ---- 経路 ---- */
+async function showRoute(r){
+  dest=r;tab='results';routes=[];drawRoutes();
+  const here=await locate(),o=here||map.getCenter(),m=mode;
+  if(!here)alert('現在地を取得できないため、地図の中心を出発地にします');
+  try{
+    const data=await getJson(`https://routing.openstreetmap.de/routed-${m}/route/v1/driving/${o.lng},${o.lat};${r.pos.lng},${r.pos.lat}?overview=full&geometries=geojson&alternatives=true`);
+    if(dest!==r||mode!==m)return;
+    routes=data.routes.map(x=>({path:x.geometry.coordinates.map(([a,b])=>[b,a]),km:x.distance/1000,min:Math.round(x.duration/60)}));
+    sel=0;
+    if(routes.length)map.fitBounds(routes[0].path,{padding:[30,30]});
+  }catch(e){if(dest===r)alert('経路を取得できませんでした：'+e.message)}
+  drawRoutes();render();
+}
+function drawRoutes(){
+  lines.forEach(l=>l.remove());
+  lines=routes.map((rt,i)=>L.polyline(rt.path,{color:i===sel?'#0b6e75':'#8b9aa1',weight:i===sel?7:4})
+    .addTo(map).on('click',()=>{sel=i;drawRoutes();render()}));
+  lines[sel]?.bringToFront();
+}
+function clearRoute(){dest=null;routes=[];drawRoutes()}
+
+/* ---- お気に入り ---- */
+const isFav=r=>favs.some(f=>f.id===r.id);
+function toggleFav(r){favs=isFav(r)?favs.filter(f=>f.id!==r.id):[...favs,r];save('osm_favs',favs);render()}
+function openSpot(f){results=[f];drawMarkers();clearRoute();map.setView([f.pos.lat,f.pos.lng],16);tab='results';render()}
+function group(list,k){return list.reduce((o,x)=>((o[x[k]]??=[]).push(x),o),{})}
+
+/* ---- 電車・バス（Googleマップで開く） ---- */
+const at=r=>`${r.pos.lat},${r.pos.lng}`;
+const spotUrl=r=>`https://www.google.com/maps/search/?api=1&query=${at(r)}`;
+const transitUrl=r=>`https://www.google.com/maps/dir/?api=1&destination=${at(r)}&travelmode=transit`;
+const transit=r=>btn('電車・バス',()=>window.open(transitUrl(r),'_blank'),'p');
+
+/* ---- Excel出力（全件を一括） ---- */
+function exportExcel(){
+  if(!window.XLSX)return alert('Excel出力の準備ができていません。通信を確認して再読み込みしてください');
+  const list=[...favs].sort((a,b)=>a.area.localeCompare(b.area,'ja')||a.genre.localeCompare(b.genre,'ja')||a.name.localeCompare(b.name,'ja'));
+  const wb=XLSX.utils.book_new(),used=new Set();
+  const addSheet=(title,items)=>{
+    const ws=XLSX.utils.aoa_to_sheet([['エリア','ジャンル','名称','住所','地図URL','電車・バス経路URL'],
+      ...items.map(f=>[f.area,f.genre,f.name,f.addr,spotUrl(f),transitUrl(f)])]);
+    items.forEach((f,i)=>{ws['E'+(i+2)].l={Target:spotUrl(f)};ws['F'+(i+2)].l={Target:transitUrl(f)}});
+    ws['!cols']=[20,12,30,40,40,40].map(wch=>({wch}));
+    ws['!autofilter']={ref:ws['!ref']};
+    const base=title.replace(/[\\\/?*:\[\]]/g,'').slice(0,28);
+    let name=base,n=2;while(used.has(name))name=base+'_'+n++;
+    used.add(name);XLSX.utils.book_append_sheet(wb,ws,name);
+  };
+  addSheet('全件',list);
+  for(const [a,items] of Object.entries(group(list,'area')))addSheet(a,items);
+  XLSX.writeFile(wb,`お気に入り_${new Date().toLocaleDateString('sv-SE')}.xlsx`);
+}
+
+/* ---- 表示 ---- */
+function render(){
+  const p=$('#panel');p.replaceChildren();
+  document.querySelectorAll('nav button').forEach(b=>b.className=b.dataset.t===tab?'on':'');
+  if(tab==='results'){
+    if(dest){
+      const bar=el('div','',{className:'bar'});
+      [['car','車'],['foot','徒歩'],['bike','自転車']].forEach(([m,t])=>bar.append(btn(t,()=>{mode=m;showRoute(dest)},m===mode?'on':'')));
+      bar.append(transit(dest));
+      bar.append(btn('経路を消す',()=>{clearRoute();render()}));
+      p.append(el('small',dest.name+'への経路'),bar);
+      routes.forEach((rt,i)=>{
+        const r=row(`経路${i+1}　${rt.min}分`,`${rt.km.toFixed(1)} km`,()=>{sel=i;drawRoutes();render()});
+        if(i===sel)r.classList.add('on');p.append(r);
+      });
+    }
+    results.forEach(r=>p.append(row(r.name,r.addr,()=>{map.setView([r.pos.lat,r.pos.lng],16)},
+      btn('車・徒歩',()=>showRoute(r)),transit(r),btn(isFav(r)?'★':'☆',()=>toggleFav(r)),btn('✕',()=>removeResult(r)))));
+    if(!results.length)p.append(el('p','上の欄から検索してください'));
+  }else if(tab==='history'){
+    history_.forEach(h=>p.append(row(h.q,new Date(h.at).toLocaleString('ja-JP'),()=>{$('#q').value=h.q;search(h.q,h.center,h.zoom)})));
+    if(!history_.length)p.append(el('p','検索すると直近5件がここに残ります'));
+  }else{
+    if(favs.length)p.append(btn('Excelに全件出力',exportExcel,'p'));
+    for(const [a,inArea] of Object.entries(group(favs,'area'))){
+      const d=el('details','',{open:true});d.append(el('summary',`${a}（${inArea.length}）`));
+      for(const [g,spots] of Object.entries(group(inArea,'genre'))){
+        const gd=el('details','',{open:true});gd.append(el('summary',g));
+        spots.forEach(f=>gd.append(row(f.name,f.addr,()=>openSpot(f),btn('車・徒歩',()=>{openSpot(f);showRoute(f)}),transit(f),btn('✕',()=>toggleFav(f)))));
+        d.append(gd);
+      }
+      p.append(d);
+    }
+    if(!favs.length)p.append(el('p','検索結果の☆で保存できます'));
+  }
+}
+$('#go').onclick=()=>{$('#q').blur();search($('#q').value.trim())};
+$('#q').onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing)$('#go').click()};
+$('#clear').onclick=clearResults;
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{tab=b.dataset.t;render()});
+start();
+</script>
+</body>
+</html>
